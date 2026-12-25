@@ -84,6 +84,7 @@ graph TD
 ### 🚀 Hochleistungs-Firmware (C++ / ESP-IDF)
 - **Zero-Copy & StreamBuffers**: Effiziente Datenverarbeitung im ESP32-S3 mittels FreeRTOS `StreamBuffer`, minimierte Heap-Allokationen und binäres WebSocket-Streaming.
 - **Hardware-Touch-Wakeup**: Fortschrittliches Sleep-Management inklusive ESP32-S3 Touch FSM für extrem stromsparenden Batteriebetrieb.
+- **UV-Überwachung**: Der LTR390 misst den UV-Index über I²C (SDA GPIO 5, SCL GPIO 6) und überträgt ihn an das lokale Dashboard.
 
 ### 💻 Erweitertes Web-Dashboard (Frontend)
 Das vollständig lokal vom ESP32 (via LittleFS) ausgelieferte Web-Frontend bietet eine Desktop-Klasse Analyse-Umgebung:

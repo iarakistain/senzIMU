@@ -145,6 +145,7 @@ function handleWorkerMessage(data, replyPort = null) {
     let acc = [];
     let gyro = [];
     let temp = [];
+    let uv = [];
     let info = [];
     let acccalib = [];
     let accraw = [];
@@ -334,6 +335,13 @@ function handleWorkerMessage(data, replyPort = null) {
           break;
         }
 
+        case 5: { // LTR390 UV index
+          uv.push({
+            time: currentTimestamp + timeSyncOffset,
+            value: view.getFloat32(offset + 1, true),
+          });
+          break;
+        }
 
         case 30: {
 
@@ -445,7 +453,7 @@ function handleWorkerMessage(data, replyPort = null) {
       replyPort.postMessage({ type: 'ack' });
       maybeReportDecodeStats(replyPort);
     }
-    postMessage({ acc, gyro, temp, info, acccalib, accraw, gyroraw, gyrocalib })
+    postMessage({ acc, gyro, temp, uv, info, acccalib, accraw, gyroraw, gyrocalib })
   }
 
   else if (event.data?.type === 'attachInputPort') {

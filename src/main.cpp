@@ -7,11 +7,13 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_log.h"
 #include "LSM6DSO.h"
+#include "LTR390.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <sys/param.h>
@@ -551,8 +553,27 @@ typedef struct {
 } runtime_transport_stats_t;
 
 StreamBufferHandle_t sensorStream;
+static SemaphoreHandle_t streamWriteMutex = NULL;
+static QueueHandle_t uvPacketQueue = NULL;
 static runtime_transport_stats_t g_runtime_transport_stats = {};
 static bool g_temp_sensor_ready = false;
+
+static bool send_stream_packet(const uint8_t packet[PACKET_SIZE]) {
+    if (sensorStream == NULL || streamWriteMutex == NULL ||
+        xSemaphoreTake(streamWriteMutex, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+
+    if (xStreamBufferSpacesAvailable(sensorStream) < PACKET_SIZE) {
+        xSemaphoreGive(streamWriteMutex);
+        return false;
+    }
+
+    const bool sent =
+        xStreamBufferSend(sensorStream, packet, PACKET_SIZE, 0) == PACKET_SIZE;
+    xSemaphoreGive(streamWriteMutex);
+    return sent;
+}
 
 static runtime_transport_stats_t snapshot_runtime_transport_stats() {
     runtime_transport_stats_t snapshot = {
@@ -702,7 +723,9 @@ void send_config_value(uint8_t subId, uint16_t value) {
     buf[6] = 0;
 
     // Versenden
-    xStreamBufferSend(sensorStream, buf, sizeof(buf), 0);
+    if (!send_stream_packet(buf)) {
+        ESP_LOGW("CONFIGSEND", "Config packet dropped: stream buffer has no complete packet space");
+    }
 
     ESP_LOGI("CONFIGSEND", "Config sent: mainTag=30 subId=%u value=%u", subId, value);
 }
@@ -713,7 +736,9 @@ void send_config_float(uint8_t subId, float value) {
     buf[1] = subId;
     memcpy(&buf[2], &value, sizeof(float)); 
     buf[6] = 0;
-    xStreamBufferSend(sensorStream, buf, sizeof(buf), 0);
+    if (!send_stream_packet(buf)) {
+        ESP_LOGW("CONFIGSEND", "Config packet dropped: stream buffer has no complete packet space");
+    }
     ESP_LOGI("CONFIGSEND", "Config sent float: mainTag=30 subId=%u value=%.6f", subId, value);
 }
 
@@ -725,6 +750,10 @@ void send_config_float(uint8_t subId, float value) {
 #define MISO_PIN   8
 #define MOSI_PIN   9
 #define SPI_SPEED  5000000
+
+#define LTR390_I2C_PORT I2C_NUM_0
+#define LTR390_SDA_PIN  5
+#define LTR390_SCL_PIN  6
 
 
 
@@ -1122,10 +1151,13 @@ static esp_err_t queue_ws_frame_copy(httpd_handle_t server_handle, int fd, httpd
 // IMU device
 spi_device_handle_t spiDevice;
 LSM6DSO imu;
+static LTR390 uvSensor(LTR390_I2C_PORT);
+static bool uvSensorReady = false;
 
 // Forward declarations
 esp_err_t websocket_handler(httpd_req_t *req);
 void sensor_task(void *arg);
+void uv_sensor_task(void *arg);
 void ws_net_task(void *arg);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2388,10 +2420,22 @@ void initIMU() {
     ESP_LOGI(TAG, "IMU initialized and ready"); 
 }
 
+void initUVSensor() {
+    const esp_err_t ret = uvSensor.begin(LTR390_SDA_PIN, LTR390_SCL_PIN);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "LTR390 UV sensor unavailable: %s", esp_err_to_name(ret));
+        return;
+    }
 
+    uvSensorReady = true;
+}
 
-
-
+bool send_uv_packet(const float uvIndex) {
+    uint8_t packet[PACKET_SIZE] = {};
+    packet[0] = (5 << 3);
+    memcpy(&packet[1], &uvIndex, sizeof(uvIndex));
+    return send_stream_packet(packet);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 void sensor_task(void* pvParameters) {
@@ -2408,6 +2452,23 @@ void sensor_task(void* pvParameters) {
 
     while (1) {
         esp_task_wdt_reset();
+
+        float uvIndex = 0.0f;
+        while (uvPacketQueue != NULL &&
+               xQueueReceive(uvPacketQueue, &uvIndex, 0) == pdTRUE) {
+            if (send_uv_packet(uvIndex)) {
+                __atomic_add_fetch(&g_runtime_transport_stats.sensor_bytes_read,
+                                   PACKET_SIZE,
+                                   __ATOMIC_RELAXED);
+                __atomic_add_fetch(&g_runtime_transport_stats.sensor_packets_read,
+                                   1,
+                                   __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&g_runtime_transport_stats.stream_dropped_bytes,
+                                   PACKET_SIZE,
+                                   __ATOMIC_RELAXED);
+            }
+        }
 
     if (imuConfigChanged) {
         imuConfigChanged = false; // Flag zurücksetzen
@@ -2466,19 +2527,35 @@ void sensor_task(void* pvParameters) {
         int available_bytes = available_frames * 7;
 
         while (available_bytes >= 7) {
+            if (xSemaphoreTake(streamWriteMutex, portMAX_DELAY) != pdTRUE) {
+                ESP_LOGE(TAG, "Failed to acquire stream write mutex");
+                break;
+            }
+
             uint16_t burst = available_bytes;
             if (burst > maxFifoBlock) burst = (maxFifoBlock / 7) * 7;
+            const size_t writable_bytes = xStreamBufferSpacesAvailable(sensorStream);
+            burst = (uint16_t)((writable_bytes < burst ? writable_bytes : burst) / PACKET_SIZE) *
+                    PACKET_SIZE;
+            if (burst == 0) {
+                xSemaphoreGive(streamWriteMutex);
+                break;
+            }
 
             status_t rc = imu.fifoburstRead(fifoBuf, burst);
             if (rc != IMU_SUCCESS) {
+                xSemaphoreGive(streamWriteMutex);
                 ESP_LOGE(TAG, "FIFO Burst-Read failed!");
                 break;
             }
 
-            __atomic_add_fetch(&g_runtime_transport_stats.sensor_bytes_read, burst, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_runtime_transport_stats.sensor_packets_read, burst / PACKET_SIZE, __ATOMIC_RELAXED);
+            size_t sent = xStreamBufferSend(sensorStream, fifoBuf, burst, 0);
+            xSemaphoreGive(streamWriteMutex);
 
-            size_t sent = xStreamBufferSend(sensorStream, fifoBuf, burst, pdMS_TO_TICKS(2));
+            __atomic_add_fetch(&g_runtime_transport_stats.sensor_bytes_read, sent, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_runtime_transport_stats.sensor_packets_read,
+                               sent / PACKET_SIZE,
+                               __ATOMIC_RELAXED);
             if (sent < burst) {
                 TickType_t now = xTaskGetTickCount();
                 __atomic_add_fetch(&g_runtime_transport_stats.stream_dropped_bytes, (burst - sent), __ATOMIC_RELAXED);
@@ -2508,6 +2585,28 @@ void sensor_task(void* pvParameters) {
     vTaskDelete(NULL);
 }
 
+void uv_sensor_task(void *arg) {
+    ESP_LOGI(TAG, "LTR390 UV task ready");
+
+    while (1) {
+        if (uvSensorReady) {
+            float uvIndex = 0.0f;
+            uint32_t rawUv = 0;
+            const esp_err_t ret = uvSensor.readUvIndex(&uvIndex, &rawUv);
+            if (ret == ESP_OK) {
+                if (xQueueOverwrite(uvPacketQueue, &uvIndex) != pdPASS) {
+                    ESP_LOGW(TAG, "Failed to publish LTR390 UV measurement");
+                } else {
+                    ESP_LOGI(TAG, "UV index: %.2f (raw=%lu)", static_cast<double>(uvIndex),
+                             static_cast<unsigned long>(rawUv));
+                }
+            } else {
+                ESP_LOGW(TAG, "LTR390 read failed: %s", esp_err_to_name(ret));
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 // WS NET TASK: Pakete sammeln und an alle WebSocket Clients senden
@@ -2892,6 +2991,12 @@ extern "C" void app_main() {
             ESP_LOGE(TAG, "StreamBuffer creation failed");
             // Fehlerbehandlung
         }
+    streamWriteMutex = xSemaphoreCreateMutex();
+    if (streamWriteMutex == NULL) {
+        set_rgb_state(LED_STATE_RED);
+        ESP_LOGE(TAG, "Stream write mutex creation failed");
+        return;
+    }
 
     list_files("/littlefs");
 
@@ -2908,6 +3013,15 @@ extern "C" void app_main() {
     start_http_server();
 
     initIMU();
+    initUVSensor();
+    if (uvSensorReady) {
+        uvPacketQueue = xQueueCreate(1, sizeof(float));
+        if (uvPacketQueue == NULL) {
+            uvSensorReady = false;
+            set_rgb_state(LED_STATE_RED);
+            ESP_LOGE(TAG, "UV packet queue creation failed");
+        }
+    }
 
     ESP_LOGI(TAG, "ALL LOADED - READY");
     // LED State wird nun vom wifi_watchdog_task kontinuierlich gesteuert!
@@ -2919,6 +3033,9 @@ extern "C" void app_main() {
     esp_task_wdt_delete(NULL);
 
     xTaskCreatePinnedToCore(sensor_task, "sensor_task", 12288, NULL, 15, NULL, 1); // Sensorlast auf Core 1, damit WiFi/HTTP auf Core 0 Luft behalten
+    if (uvSensorReady) {
+        xTaskCreatePinnedToCore(uv_sensor_task, "uv_sensor_task", 4096, NULL, 3, NULL, 0);
+    }
     xTaskCreatePinnedToCore(ws_net_task, "ws_net_task", 16384, NULL, 5, NULL, 0); // WS-Transport nahe am WiFi/HTTP-Stack auf Core 0
     xTaskCreate(wifi_watchdog_task, "wifi_wd_task", 4096, NULL, 2, NULL);
                             

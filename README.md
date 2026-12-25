@@ -84,6 +84,7 @@ graph TD
 ### 🚀 High-Performance Firmware (C++ / ESP-IDF)
 - **Zero-Copy & StreamBuffers**: Efficient data processing in the ESP32-S3 using FreeRTOS `StreamBuffer`, minimized heap allocations, and binary WebSocket streaming.
 - **Hardware Touch-Wakeup**: Advanced sleep management including ESP32-S3 Touch FSM for extremely power-efficient battery operation.
+- **UV Monitoring**: The LTR390 sensor measures UV index over I²C (SDA GPIO 5, SCL GPIO 6) and streams it to the local dashboard.
 
 ### 💻 Advanced Web Dashboard (Frontend)
 The web frontend, served entirely locally from the ESP32 (via LittleFS), provides a desktop-class analysis environment:

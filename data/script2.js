@@ -213,6 +213,7 @@ const tempBuffer = new MultiRingBuffer2(
 
 let dark = true;
 let currentSampleRate = 0;
+let currentUVIndex = 0;
 
 window.resetDashboardBuffers = function() {
     accBuffer.clear();
@@ -3121,7 +3122,7 @@ if (currentOrientationMode === 1) {
 
 // === Decode Worker einrichten ===
 window.processSensorBatch = function(data, channelIndex = 0, nodeDef = null) {
-    const { acc, gyro, temp, info, acccalib, accraw, gyroraw, gyrocalib } = data;
+    const { acc, gyro, temp, uv, info, acccalib, accraw, gyroraw, gyrocalib } = data;
 
         const targetIp = document.getElementById("settingsSensorTarget")?.value || "192.168.4.1";
         const isTarget = nodeDef ? (nodeDef.ip === targetIp) : true;
@@ -3331,6 +3332,18 @@ window.processSensorBatch = function(data, channelIndex = 0, nodeDef = null) {
             for (let i = 0; i < temp.length; i++) {
                 let sample = temp[i];
                 tempBuffer.push([sample.time, sample.value]);
+            }
+        }
+    }
+
+    if (uv && uv.length > 0) {
+        const latestUv = uv[uv.length - 1].value;
+        if (Number.isFinite(latestUv)) {
+            currentUVIndex = latestUv;
+            if (nodeDef) {
+                nodeDef.currentUVIndex = latestUv;
+            } else if (window.activeSensors?.[0]) {
+                window.activeSensors[0].currentUVIndex = latestUv;
             }
         }
     }
@@ -3919,11 +3932,17 @@ class SensorNode {
         };
 
         this.decodeWorker.onmessage = (event) => {
-            const { acc, gyro, temp, info, acccalib, gyrocalib } = event.data;
+            const { acc, gyro, temp, uv, info, acccalib, gyrocalib } = event.data;
             if (temp && temp.length > 0) {
                 const latestTemp = temp[temp.length - 1].value;
                 if (Number.isFinite(latestTemp)) {
                     this.currentTemperature = latestTemp;
+                }
+            }
+            if (uv && uv.length > 0) {
+                const latestUv = uv[uv.length - 1].value;
+                if (Number.isFinite(latestUv)) {
+                    this.currentUVIndex = latestUv;
                 }
             }
             if (!acc || acc.length === 0) {
@@ -5205,6 +5224,7 @@ window.updateDashboard = function updateDashboard() {
         let gyroYHtml = "";
         let gyroZHtml = "";
         let tempHtml = "";
+        let uvHtml = "";
         let srHtml = "";
         let gyroSrHtml = "";
         let timeHtml = "";
@@ -5227,6 +5247,7 @@ window.updateDashboard = function updateDashboard() {
                 let gz = (gSmp && !isDisconnected) ? gSmp.z.toFixed(1) : "---";
                 
                 let tempNode = (Number.isFinite(node.currentTemperature) && !isDisconnected) ? node.currentTemperature.toFixed(1) : "---";
+                let uvNode = (Number.isFinite(node.currentUVIndex) && !isDisconnected) ? node.currentUVIndex.toFixed(2) : "---";
                 let srNode = "---";
                 if (node.accBuffer && node.accBuffer.length > 0 && !isDisconnected) {
                     srNode = estimateRecentSampleRateHz(node.accBuffer).toFixed(0);
@@ -5249,6 +5270,7 @@ window.updateDashboard = function updateDashboard() {
                 gyroYHtml += `<span style="${style}">CH${idx+1}: ${gy}</span>`;
                 gyroZHtml += `<span style="${style}">CH${idx+1}: ${gz}</span>`;
                 tempHtml += `<span style="${style}">CH${idx+1}: ${tempNode}</span>`;
+                uvHtml += `<span style="${style}">CH${idx+1}: ${uvNode}</span>`;
                 srHtml += `<span style="${style}">CH${idx+1}: ${srNode}</span>`;
                 gyroSrHtml += `<span style="${style}">CH${idx+1}: ${gyroSrNode}</span>`;
                 timeHtml += `<span style="${style}">CH${idx+1}: ${timeNode}</span>`;
@@ -5262,12 +5284,14 @@ window.updateDashboard = function updateDashboard() {
             gyroYHtml = ls ? ls.y.toFixed(1) : "0.0";
             gyroZHtml = ls ? ls.z.toFixed(1) : "0.0";
             tempHtml = currentTemperature.toFixed(1);
+            uvHtml = currentUVIndex.toFixed(2);
             srHtml = Samplerate1.toFixed(0);
             gyroSrHtml = (typeof gyroBuffer !== 'undefined' && gyroBuffer && gyroBuffer.length > 0) ? estimateRecentSampleRateHz(gyroBuffer).toFixed(0) : "0";
             timeHtml = lastAccSample ? formatRuntimeMicroseconds(lastAccSample.time, 2) : "0.00";
         }
 
         document.getElementById("temperature").innerHTML = tempHtml;
+        document.getElementById("uvIndex").innerHTML = uvHtml;
         document.getElementById("samplerate").innerHTML = srHtml;
         document.getElementById("gyrosamplerate").innerHTML = gyroSrHtml;
         document.getElementById("timestamp").innerHTML = timeHtml;
